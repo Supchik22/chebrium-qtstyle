@@ -48,6 +48,9 @@ struct Look {
     qreal round = 1.0;  // 0 nearly square .. 1 pills
     qreal depth = 1.0;  // 0 flat .. 1.5 keys that stand out
     bool flat = false;
+    // the values of a style file (Memrium Design or the user's own), as the shell worked them out; empty: none
+    QHash<QString, QString> style;
+    bool design() const { return !style.isEmpty(); }
     qreal popupOpacity = 0.0;  // 0: like the windows
     bool slide = true;
     qreal opacity = 1.0;  // the theme's window opacity: below 1 the shell frosts what is behind a popup
@@ -133,6 +136,7 @@ void readFile(QFile &f, Look &l) {
         } else if (k == "controls_round") l.round = qBound(0.0, v.toDouble(), 1.0);
         else if (k == "controls_depth") l.depth = qBound(0.0, v.toDouble(), 1.5);
         else if (k == "controls") l.flat = v.contains("flat");
+        else if (k.startsWith("style_")) l.style.insert(k.mid(6), v.startsWith('"') ? v.mid(1, v.size() - 2) : v);
         else if (k == "opacity") l.opacity = qBound(0.0, v.toDouble(), 1.0);
         else if (k == "popup_opacity") l.popupOpacity = qBound(0.0, v.toDouble(), 1.0);
         else if (k == "slide") l.slide = v == "true";
@@ -144,9 +148,39 @@ QColor mix(const QColor &a, const QColor &b, qreal t) {
                             a.blueF() + (b.blueF() - a.blueF()) * t, a.alphaF() + (b.alphaF() - a.alphaF()) * t);
 }
 
+// A colour the shell worked out from the style file (`style_light_button = "r g b a"` or `"accent a"`), laid over the
+// page so that it is opaque.
+QColor styled(const Look &l, const char *name) {
+    auto read = [&](const QString &key) {
+        const QStringList v = l.style.value(key).split(' ', Qt::SkipEmptyParts);
+        QColor c = l.accent;
+        qreal a = 1;
+        if (v.size() == 2) a = v[1].toDouble();
+        else if (v.size() == 4) { c = QColor::fromRgbF(v[0].toDouble(), v[1].toDouble(), v[2].toDouble()); a = v[3].toDouble(); }
+        return std::pair<QColor, qreal>(c, a);
+    };
+    const QString tag = l.dark ? "dark_" : "light_";
+    const auto page = read(tag + "surface"), c = read(tag + name);
+    return mix(page.first, c.first, qBound(0.0, c.second, 1.0));
+}
+
+// whether the style says this colour at all
+bool has(const Look &l, const char *name) {
+    return l.style.contains((l.dark ? QString("dark_") : QString("light_")) + name);
+}
+
+qreal measure(const Look &l, const char *name, qreal fallback) {
+    bool ok = false;
+    const qreal v = l.style.value(name).toDouble(&ok);
+    return ok ? v : fallback;
+}
+
 QPalette makePalette(const Look &l) {
     QColor window, base, button, text, mid;
-    if (l.dark) {
+    if (l.design()) {
+        window = base = styled(l, "surface"); text = styled(l, "text"); mid = styled(l, "border");
+        button = styled(l, "button");
+    } else if (l.dark) {
         window = {33, 33, 33}; base = {27, 27, 27}; button = {48, 48, 48}; text = {238, 238, 238}; mid = {82, 82, 82};
     } else {
         window = {247, 249, 255}; base = {255, 255, 255}; button = {229, 232, 240}; text = {28, 30, 36}; mid = {190, 196, 210};
@@ -177,6 +211,13 @@ QPalette makePalette(const Look &l) {
     // a window that is not in front keeps its chosen rows pale, with ink on them (white would vanish on the pale colour)
     p.setColor(QPalette::Inactive, QPalette::Highlight, mix(window, l.accent, 0.45));
     p.setColor(QPalette::Inactive, QPalette::HighlightedText, text);
+    if (l.design()) {
+        p.setColor(QPalette::AlternateBase, styled(l, "container"));
+        p.setColor(QPalette::ToolTipBase, styled(l, "raised"));
+        p.setColor(QPalette::PlaceholderText, styled(l, "muted"));
+        p.setColor(QPalette::ButtonText, styled(l, "button_text"));
+        p.setColor(QPalette::Disabled, QPalette::ButtonText, mix(window, styled(l, "button_text"), 0.4));
+    }
     return p;
 }
 
@@ -272,7 +313,7 @@ public:
         case PM_IndicatorWidth:
         case PM_IndicatorHeight:
         case PM_ExclusiveIndicatorWidth:
-        case PM_ExclusiveIndicatorHeight: return 16;
+        case PM_ExclusiveIndicatorHeight: return look.design() ? 18 : 16;
         case PM_SliderThickness:
         case PM_SliderLength: return 18;
         default: return QProxyStyle::pixelMetric(m, o, w);
@@ -290,6 +331,8 @@ public:
 
     QSize sizeFromContents(ContentsType t, const QStyleOption *o, const QSize &sz, const QWidget *w) const override {
         QSize s = QProxyStyle::sizeFromContents(t, o, sz, w);
+        // design::CONTROL: a button or a field is 34 px tall
+        if (look.design() && (t == CT_PushButton || t == CT_ComboBox || t == CT_LineEdit || t == CT_SpinBox)) return QSize(s.width(), qMax(s.height(), 34));
         if (t == CT_ItemViewItem && w && w->inherits("QComboBoxListView")) return QSize(s.width() + 20, qMax(s.height() + 14, 34));
         if (t == CT_MenuItem) {
             const auto *m = qstyleoption_cast<const QStyleOptionMenuItem *>(o);
@@ -434,12 +477,17 @@ public:
         }
         case PE_FrameGroupBox:
         case PE_FrameTabWidget: {
+            // under the tabs the page usually holds a list that fills it to the corners: a round card there is poked
+            // through, so the design draws none (the list has its own hairline)
+            if (e == PE_FrameTabWidget && look.design()) return;
             const QRectF r = QRectF(o->rect).adjusted(.5, .5, -.5, -.5);
             p->save();
             p->setRenderHint(QPainter::Antialiasing);
             p->setPen(QPen(edge(), 1));
-            p->setBrush(Qt::NoBrush);
-            p->drawRoundedRect(r, 10, 10);
+            // design::container: its tone with a hairline round it, radius::M
+            if (look.design()) p->setBrush(styled(look, "container")); else p->setBrush(Qt::NoBrush);
+            const qreal gr = look.design() ? measure(look, "radius", 14) : 10;
+            p->drawRoundedRect(r, gr, gr);
             p->restore();
             return;
         }
@@ -448,11 +496,14 @@ public:
             // an editor inside a combo box is drawn with the box
             return;
         case PE_PanelLineEdit: {
+            // the line inside a spin box or an editable combo box: the box round it is the field already
+            if (look.design() && w && w->parentWidget() && (qobject_cast<const QAbstractSpinBox *>(w->parentWidget()) || qobject_cast<const QComboBox *>(w->parentWidget()))) return;
             if (w && qobject_cast<const QWidget *>(w->parentWidget()) && w->parentWidget()->inherits("QComboBox")) return;
             field(p, o, o->rect);
             return;
         }
         case PE_IndicatorCheckBox: {
+            if (look.design()) { designMark(p, o, false); return; }
             const QRectF r = QRectF(o->rect).adjusted(.5, .5, -.5, -.5);
             const bool on = o->state & (State_On | State_NoChange);
             p->save();
@@ -472,6 +523,7 @@ public:
             return;
         }
         case PE_IndicatorRadioButton: {
+            if (look.design()) { designMark(p, o, true); return; }
             const QRectF r = QRectF(o->rect).adjusted(.5, .5, -.5, -.5);
             const bool on = o->state & State_On;
             p->save();
@@ -494,7 +546,7 @@ public:
             const auto *b = qstyleoption_cast<const QStyleOptionButton *>(o);
             if (b && (b->features & QStyleOptionButton::DefaultButton)) {
                 QStyleOptionButton c(*b);
-                c.palette.setColor(QPalette::ButtonText, Qt::white);
+                c.palette.setColor(QPalette::ButtonText, look.design() ? styled(look, "primary_text") : QColor(Qt::white));
                 QProxyStyle::drawControl(e, &c, p, w);
                 return;
             }
@@ -771,6 +823,7 @@ public:
             if (h) done.setRight(hr.center().x()); else done.setTop(hr.center().y());
             if (!h) done = QRectF(groove.x(), hr.center().y(), t, groove.bottom() - hr.center().y());
             const bool en = o->state & State_Enabled;
+            if (look.design()) { designSlider(p, o, gr, hr, h, sl->upsideDown); return; }
             p->save();
             p->setRenderHint(QPainter::Antialiasing);
             p->setPen(Qt::NoPen);
@@ -1152,7 +1205,7 @@ private:
     // the fill of fields, boxes and the unchecked indicators: a little off the window towards the ink
     QColor fieldFill() const { return mix(pal.color(QPalette::Window), pal.color(QPalette::Text), look.dark ? 0.08 : 0.06); }
 
-    QColor edge() const { return look.dark ? QColor(255, 255, 255, 38) : QColor(0, 0, 0, 56); }
+    QColor edge() const { if (look.design()) return styled(look, "border"); return look.dark ? QColor(255, 255, 255, 38) : QColor(0, 0, 0, 56); }
 
     qreal corner(const QRectF &r, qreal cap) const { return qMin(qMin(r.height() / 2, cap), 4 + (r.height() / 2 - 4) * look.round); }
 
@@ -1160,6 +1213,79 @@ private:
         const bool h = r.width() >= r.height();
         const qreal t = withText && h ? 16 : 6;
         return h ? QRectF(r.x(), r.center().y() - t / 2 + .5, r.width(), t) : QRectF(r.center().x() - t / 2 + .5, r.y(), t, r.height());
+    }
+
+    // `Controls::radius` of chebrium: half the height at round 1, squarer below it
+    qreal designCorner(const QRectF &r) const { return qMin(r.width(), r.height()) / 2 * (0.28 + 0.72 * measure(look, "roundness", 0.75)); }
+
+    // the `disc` slider: a rail of 10, the accent up to a gap of 3 round a handle of 16 that grows under the pointer
+    void designSlider(QPainter *p, const QStyleOption *o, const QRect &gr, const QRect &hr, bool h, bool upsideDown) const {
+        const bool en = o->state & State_Enabled;
+        const qreal d = measure(look, "knob", 16) + ((o->state & State_Sunken) ? 2 : (o->state & State_MouseOver) && en ? 1 : 0);
+        const qreal gap = measure(look, "gap", 3), rail = measure(look, "rail", 10);
+        const QPointF c = h ? QPointF(QRectF(hr).center().x(), QRectF(gr).center().y()) : QPointF(QRectF(gr).center().x(), QRectF(hr).center().y());
+        const qreal from = h ? gr.x() : gr.y(), to = h ? gr.x() + gr.width() : gr.y() + gr.height(), at = h ? c.x() : c.y();
+        auto bar = [&](qreal a, qreal b, const QColor &col) {
+            if (b - a < 0.5) return;
+            p->setBrush(col);
+            p->drawRoundedRect(h ? QRectF(a, c.y() - rail / 2, b - a, rail) : QRectF(c.x() - rail / 2, a, rail, b - a), rail / 2, rail / 2);
+        };
+        const QColor colour = styled(look, "slider");
+        const QColor acc = en ? colour : mix(pal.color(QPalette::Window), colour, 0.5);
+        const QColor bed = styled(look, "bed");
+        p->save();
+        p->setRenderHint(QPainter::Antialiasing);
+        p->setPen(Qt::NoPen);
+        bar(from, at - d / 2 - gap, upsideDown ? bed : acc);
+        bar(at + d / 2 + gap, to, upsideDown ? acc : bed);
+        p->setBrush(has(look, "knob_colour") ? styled(look, "knob_colour") : acc);
+        if (has(look, "knob_border_colour")) p->setPen(QPen((o->state & State_MouseOver) && en ? colour : styled(look, "knob_border_colour"), 1));
+        p->drawEllipse(c, d / 2, d / 2);
+        p->restore();
+    }
+
+    // check boxes (`square`) and radio buttons (`dot`) of 18 px
+    void designMark(QPainter *p, const QStyleOption *o, bool radio) const {
+        const bool on = o->state & (State_On | State_NoChange), hot = o->state & State_MouseOver;
+        const QRectF r = o->rect;
+        const QColor ink = pal.color(QPalette::Text), page = pal.color(QPalette::Window);
+        const QColor fresh = look.dark ? QColor::fromRgbF(0.12, 0.125, 0.16) : QColor(Qt::white);
+        const qreal rad = radio ? 9 : (look.design() ? measure(look, "check_radius", 3) : 3);
+        if (look.design()) {
+            // the box as the style file has it
+            const bool rim = has(look, "check_on_border_colour");
+            const QColor fill = styled(look, "check_on"), line = rim ? styled(look, "check_on_border_colour") : fill;
+            p->save();
+            p->setRenderHint(QPainter::Antialiasing);
+            p->setPen(Qt::NoPen);
+            p->setBrush(on ? line : styled(look, "check_border"));
+            p->drawRoundedRect(r, rad, rad);
+            if (radio || !on) { p->setBrush(styled(look, "check_bg")); p->drawRoundedRect(r.adjusted(1.5, 1.5, -1.5, -1.5), rad - 1.5, rad - 1.5); }
+            else if (rim) { p->setBrush(fill); p->drawRoundedRect(r.adjusted(1.5, 1.5, -1.5, -1.5), qMax(0.0, rad - 1.5), qMax(0.0, rad - 1.5)); }
+            if (on && radio) { p->setBrush(line); p->drawEllipse(r.center(), 4.5, 4.5); }
+            else if (on) {
+                p->setPen(QPen(styled(look, "check_mark"), 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+                auto at = [&](qreal x, qreal y) { return QPointF(r.x() + r.width() * x, r.y() + r.height() * y); };
+                if (o->state & State_NoChange) p->drawLine(at(.28, .5), at(.72, .5));
+                else { QPainterPath path; path.moveTo(at(.26, .52)); path.lineTo(at(.43, .68)); path.lineTo(at(.74, .33)); p->drawPath(path); }
+            }
+            p->restore();
+            return;
+        }
+        p->save();
+        p->setRenderHint(QPainter::Antialiasing);
+        p->setPen(Qt::NoPen);
+        p->setBrush(on ? look.accent : mix(page, ink, hot ? 0.35 : 0.28));
+        p->drawRoundedRect(r, rad, rad);
+        if (radio || !on) { p->setBrush(fresh); p->drawRoundedRect(r.adjusted(1.5, 1.5, -1.5, -1.5), rad - 1.5, rad - 1.5); }
+        if (on && radio) { p->setBrush(look.accent); p->drawEllipse(r.center(), 4.5, 4.5); }
+        else if (on) {
+            p->setPen(QPen(Qt::white, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            auto pt = [&](qreal x, qreal y) { return QPointF(r.x() + r.width() * x, r.y() + r.height() * y); };
+            if (o->state & State_NoChange) p->drawLine(pt(.28, .5), pt(.72, .5));
+            else { QPainterPath path; path.moveTo(pt(.26, .52)); path.lineTo(pt(.43, .68)); path.lineTo(pt(.74, .33)); p->drawPath(path); }
+        }
+        p->restore();
     }
 
     // a raised key: a soft shadow, a face a little lighter at the top, a thin edge
@@ -1170,6 +1296,35 @@ private:
         if (!en) base = mix(pal.color(QPalette::Window), base, 0.6);
         else if (down) base = look.dark ? base.lighter(112) : base.darker(108);
         else if (hot) base = look.dark ? base.lighter(110) : mix(base, look.accent, fill.isValid() ? 0.0 : 0.06).lighter(fill.isValid() ? 108 : 100);
+        // filled and tonal buttons of the design: flat, the accent at 90 % or 8 % ink, a little more under the pointer
+        if (look.design()) {
+            const QColor page = pal.color(QPalette::Window), ink = pal.color(QPalette::Text);
+            const bool lit = hot && en;
+            QColor c = !fill.isValid() ? styled(look, down || lit ? "button_hover" : "button") : fill == look.accent ? styled(look, down || lit ? "primary_hover" : "primary") : fill;
+            if (down && !fill.isValid()) c = mix(c, ink, 0.05);
+            if (!en) c = mix(page, c, 0.6);
+            const QRectF f(rect);
+            const qreal rr = designCorner(f);
+            p->save();
+            p->setRenderHint(QPainter::Antialiasing);
+            p->setPen(Qt::NoPen);
+            p->setBrush(c);
+            p->drawRoundedRect(f, rr, rr);
+            if ((o->state & State_HasFocus) && (o->state & State_KeyboardFocusChange)) {
+                QColor ring = look.accent; ring.setAlpha(150);
+                p->setPen(QPen(ring, 2)); p->setBrush(Qt::NoBrush);
+                p->drawRoundedRect(f.adjusted(1, 1, -1, -1), rr - 1, rr - 1);
+            }
+            // a style with hairlines round its buttons (Breeze): the accent's under the pointer and on the default one
+            if (has(look, "button_border_colour")) {
+                const bool special = fill.isValid() && fill == look.accent;
+                p->setBrush(Qt::NoBrush);
+                p->setPen(QPen((special || lit) && has(look, "button_border_hover_colour") ? styled(look, "button_border_hover_colour") : styled(look, "button_border_colour"), 1));
+                p->drawRoundedRect(f.adjusted(0.5, 0.5, -0.5, -0.5), rr, rr);
+            }
+            p->restore();
+            return;
+        }
         QRectF f = QRectF(rect).adjusted(.5, .5, -.5, lifted ? -1.5 : -.5);
         const qreal rr = corner(f, 1e9);
         p->save();
@@ -1198,12 +1353,14 @@ private:
     // a field to type in: the base colour, an edge that turns to the accent while it has the focus
     void field(QPainter *p, const QStyleOption *o, const QRect &rect) const {
         QRectF f = QRectF(rect).adjusted(.5, .5, -.5, -.5);
-        const qreal rr = corner(f, 10);
+        const qreal rr = look.design() ? qMin(measure(look, "field_radius", 10), f.height() / 2) : corner(f, 10);
         const bool focus = o->state & State_HasFocus;
         p->save();
         p->setRenderHint(QPainter::Antialiasing);
-        p->setBrush(fieldFill());
-        if (focus) p->setPen(QPen(look.accent, 1.6)); else p->setPen(Qt::NoPen);
+        p->setBrush(look.design() ? styled(look, "field_bg") : fieldFill());
+        if (focus) p->setPen(QPen(look.accent, 1.6));
+        else if (look.design() && has(look, "field_border_colour")) p->setPen(QPen(styled(look, "field_border_colour"), 1));
+        else p->setPen(Qt::NoPen);
         p->drawRoundedRect(f, rr, rr);
         p->restore();
     }
